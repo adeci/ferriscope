@@ -34,7 +34,8 @@ use smithay::{
 	output::{Mode as OutputMode, Output, PhysicalProperties, Scale as OutputScale, Subpixel},
 	reexports::{
 		calloop::{
-			self, EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction, RegistrationToken, generic::Generic,
+			self, Dispatcher, EventLoop, Interest, LoopHandle, LoopSignal, Mode, PostAction, RegistrationToken,
+			generic::Generic,
 		},
 		wayland_server::{
 			Display, DisplayHandle, ListeningSocket,
@@ -141,11 +142,17 @@ impl ClientData for ClientState {
 	fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
 }
 
+/// The Wayland display, registered as an event-loop source.
+type DisplaySource = Dispatcher<'static, Generic<Display<FerriscopeState>>, FerriscopeState>;
+
 /// The compositor state.
 pub struct FerriscopeState {
 	config: CompositorConfig,
 	start_time: Instant,
 	display_handle: DisplayHandle,
+	/// The display's event-loop source, kept to clean up the clients when the
+	/// compositor stops (see [`Self::disconnect_clients`]).
+	display_source: DisplaySource,
 	socket_name: std::ffi::OsString,
 	loop_handle: LoopHandle<'static, Self>,
 	loop_signal: LoopSignal,
@@ -529,7 +536,7 @@ impl FerriscopeState {
 		let loop_handle = event_loop.handle();
 		let loop_signal = event_loop.get_signal();
 
-		let socket_name = Self::init_wayland_listener(display, event_loop, &runtime_dir)?;
+		let (socket_name, display_source) = Self::init_wayland_listener(display, event_loop, &runtime_dir)?;
 		let wayland_display = socket_name.to_string_lossy().into_owned();
 
 		let frame_size = Size::from((config.width as i32, config.height as i32));
@@ -559,6 +566,7 @@ impl FerriscopeState {
 			config,
 			start_time,
 			display_handle,
+			display_source,
 			socket_name,
 			loop_handle,
 			loop_signal,
@@ -659,12 +667,12 @@ impl FerriscopeState {
 	}
 
 	/// Bind the first free `wayland-N` socket in `runtime_dir` and accept
-	/// clients on it. Returns the socket's name.
+	/// clients on it. Returns the socket's name and the display's source.
 	fn init_wayland_listener(
 		display: Display<Self>,
 		event_loop: &mut EventLoop<'static, Self>,
 		runtime_dir: &Path,
-	) -> Result<std::ffi::OsString> {
+	) -> Result<(std::ffi::OsString, DisplaySource)> {
 		// `wayland-0` is skipped: a client defaulting to it may reach another
 		// compositor.
 		let (socket_name, listening_socket) = (1..33)
@@ -703,20 +711,21 @@ impl FerriscopeState {
 			)
 			.map_err(|e| Error::Wayland(format!("insert listener: {e:?}")))?;
 
+		let display_source = Dispatcher::new(
+			Generic::new(display, Interest::READ, Mode::Level),
+			|_, display, state: &mut Self| {
+				// SAFETY: the display is owned by the event loop for its lifetime.
+				if let Err(e) = unsafe { display.get_mut().dispatch_clients(state) } {
+					tracing::warn!("dispatch_clients: {e:?}");
+				}
+				Ok(PostAction::Continue)
+			},
+		);
 		handle
-			.insert_source(
-				Generic::new(display, Interest::READ, Mode::Level),
-				|_, display, state| {
-					// SAFETY: the display is owned by the event loop for its lifetime.
-					if let Err(e) = unsafe { display.get_mut().dispatch_clients(state) } {
-						tracing::warn!("dispatch_clients: {e:?}");
-					}
-					Ok(PostAction::Continue)
-				},
-			)
+			.register_dispatcher(display_source.clone())
 			.map_err(|e| Error::Wayland(format!("insert display: {e:?}")))?;
 
-		Ok(socket_name)
+		Ok((socket_name, display_source))
 	}
 
 	fn insert_sources(&mut self, event_loop: &mut EventLoop<'static, Self>) -> Result<()> {
@@ -819,12 +828,54 @@ impl FerriscopeState {
 			));
 		}
 	}
+
+	/// Disconnect every client and run the destructors of its objects.
+	///
+	/// Dropping the display with clients still connected skips those
+	/// destructors, and smithay frees a `wl_surface`'s state only in its
+	/// destructor: a surface lists itself among its own children. Every surface
+	/// would keep its buffer and texture, and through the texture the renderer's
+	/// Vulkan device, after the compositor stopped.
+	fn disconnect_clients(&mut self) {
+		let handle = self.display_handle.backend_handle();
+		let source = self.display_source.clone();
+		loop {
+			let mut clients = Vec::new();
+			handle.with_all_clients(|client| clients.push(client));
+			if clients.is_empty() {
+				break;
+			}
+			for client in &clients {
+				handle.kill_client(client.clone(), DisconnectReason::ConnectionClosed);
+			}
+			// `Display::dispatch_clients` skips `cleanup()` on the Rust backend
+			// when no client socket is readable. `dispatch_single_client` always
+			// runs `cleanup()` (and drains pending destructors on the system
+			// backend); calling it for each killed client avoids relying on one
+			// call sweeping the rest, and the outer loop drains any clients or
+			// destructors queued by a destructor callback.
+			let mut display = source.as_source_mut();
+			// SAFETY: the display is only dispatched, never replaced.
+			let display = unsafe { display.get_mut() };
+			for client in clients {
+				let _ = display.backend().dispatch_single_client(self, client);
+			}
+		}
+	}
 }
 
 impl Drop for FerriscopeState {
-	/// The compositor owns the application it spawned: it does not outlive it.
+	/// The compositor owns the application it spawned and its clients' state:
+	/// neither outlives it.
 	fn drop(&mut self) {
 		self.terminate_child();
+		// Skip client teardown while unwinding: destructor handlers may panic
+		// again (aborting the embedder's process), and `display_source` is
+		// already mutably borrowed if the unwind originated inside Wayland
+		// dispatch (where `Dispatcher::as_source_mut` would panic on `RefCell`).
+		if !std::thread::panicking() {
+			self.disconnect_clients();
+		}
 	}
 }
 

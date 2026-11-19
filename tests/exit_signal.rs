@@ -15,6 +15,8 @@ use std::{
 
 use ferriscope::{Compositor, CompositorConfig, CompositorHandles};
 
+mod support;
+
 /// Output width, small enough that a software-render fallback still keeps up.
 const WIDTH: u32 = 320;
 /// Output height.
@@ -109,4 +111,43 @@ fn stopping_an_xwayland_compositor_releases_its_wayland_socket() {
 
 	compositor.stop().expect("stop");
 	assert!(!socket.exists(), "{} outlived the compositor", socket.display());
+}
+
+/// Stopping the compositor with a client still connected frees the client's
+/// state. smithay frees a surface only in its destructor, so skipping the
+/// destructors kept each surface, its buffer and its texture, and through the
+/// texture the renderer's Vulkan device, for the life of the process.
+#[test]
+#[ignore = "requires GPU"]
+fn stopping_with_a_client_connected_frees_its_buffers() {
+	let mut started = support::start(support::ClientOptions::default());
+	assert!(open_client_shm_files() > 0, "the client has no shm buffer");
+
+	assert!(started.guard.stop(), "the compositor did not stop");
+	started.client.shutdown();
+
+	// smithay closes a released shm pool on a thread of its own.
+	let deadline = Instant::now() + EXIT_TIMEOUT;
+	while open_client_shm_files() > 0 && Instant::now() < deadline {
+		std::thread::sleep(Duration::from_millis(20));
+	}
+	assert_eq!(
+		open_client_shm_files(),
+		0,
+		"the client's shm pool outlived the compositor"
+	);
+}
+
+/// Open fds of the test client's shm files: its own and the compositor's.
+fn open_client_shm_files() -> usize {
+	let prefix = std::env::temp_dir()
+		.join(format!("ferriscope-wayland-shm-{}-", std::process::id()))
+		.to_string_lossy()
+		.into_owned();
+	std::fs::read_dir("/proc/self/fd")
+		.expect("list open fds")
+		.flatten()
+		.filter_map(|fd| std::fs::read_link(fd.path()).ok())
+		.filter(|target| target.to_string_lossy().starts_with(&prefix))
+		.count()
 }
