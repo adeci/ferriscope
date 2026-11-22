@@ -35,14 +35,16 @@ impl XdgShellHandler for FerriscopeState {
 		// is the base layer, a dialog drawn over the base, or a window waiting
 		// behind it. Wayland has no Steam atoms, so it has no app id.
 		//
-		// Only the size is configured here; the pass fullscreens and activates the
-		// window that wins, and moves the keyboard.
+		// Only the size is set here; the pass fullscreens and activates the window
+		// that wins, and moves the keyboard. The first configure goes out on the
+		// initial commit (`commit_toplevel`), as xdg-shell requires: a client may
+		// read events before it commits, and wlroots' Wayland backend then misses
+		// a configure sent earlier and waits for one forever.
 		let geometry = self.output_rect();
 		surface.with_pending_state(|state| {
 			state.states.unset(xdg_toplevel::State::Activated);
 			state.size = Some(geometry.size);
 		});
-		surface.send_configure();
 		self.track_xdg_window(&surface);
 	}
 
@@ -62,11 +64,22 @@ impl XdgShellHandler for FerriscopeState {
 		}
 	}
 
+	fn maximize_request(&mut self, surface: ToplevelSurface) {
+		// Ferriscope sizes the base layer to the output itself and ignores
+		// maximize, but xdg-shell still requires a configure reply (and
+		// smithay's default impl sends one unconditionally, even before the
+		// initial commit).
+		send_toplevel_configure(&surface);
+	}
+
 	fn fullscreen_request(&mut self, surface: ToplevelSurface, _output: Option<wl_output::WlOutput>) {
 		// Only the single fullscreen window is fullscreened; a transient asking
-		// to be fullscreen stays a dialog.
+		// to be fullscreen stays a dialog, but xdg-shell still requires a
+		// configure reply once the initial configure has gone out.
 		if surface.parent().is_none() {
 			self.configure_fullscreen(&surface);
+		} else {
+			send_toplevel_configure(&surface);
 		}
 	}
 
@@ -158,6 +171,20 @@ impl FerriscopeState {
 		}
 	}
 
+	/// Send a toplevel's first configure in reply to its initial commit, with
+	/// whatever the pass has set on it since `new_toplevel`.
+	pub(in crate::shell) fn commit_toplevel(&self, surface: &WlSurface) {
+		if let Some(toplevel) = self
+			.xdg_shell_state
+			.toplevel_surfaces()
+			.iter()
+			.find(|t| t.wl_surface() == surface)
+			&& !toplevel.is_initial_configure_sent()
+		{
+			toplevel.send_configure();
+		}
+	}
+
 	/// Keep a popup inside its toplevel. The toplevel fills the output (or is
 	/// scaled to), so its geometry is the area the popup may use.
 	fn unconstrain_popup(&self, popup: &PopupSurface) {
@@ -173,6 +200,14 @@ impl FerriscopeState {
 		popup.with_pending_state(|state| {
 			state.geometry = state.positioner.get_unconstrained_geometry(target);
 		});
+	}
+}
+
+/// Send a toplevel's pending state, once its first configure has gone out.
+/// Before that the state waits for the first configure (`commit_toplevel`).
+pub(in crate::shell) fn send_toplevel_configure(toplevel: &ToplevelSurface) {
+	if toplevel.is_initial_configure_sent() {
+		toplevel.send_configure();
 	}
 }
 

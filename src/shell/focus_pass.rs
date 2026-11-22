@@ -36,6 +36,7 @@ use crate::shell::OverlayWindow;
 use crate::shell::geometry::root_surface;
 use crate::shell::geometry::window_wl_surface;
 use crate::shell::handlers::seat::FocusTarget;
+use crate::shell::handlers::xdg::send_toplevel_configure;
 
 /// What the last pass left behind, so the next one applies only a difference.
 #[derive(Default)]
@@ -152,7 +153,7 @@ impl FerriscopeState {
 			state.states.set(xdg_toplevel::State::Activated);
 			state.size = Some(self.output_rect().size);
 		});
-		surface.send_configure();
+		send_toplevel_configure(surface);
 	}
 
 	/// `MakeFocusDirty()` (`steamcompmgr.cpp:992`).
@@ -338,7 +339,7 @@ impl FerriscopeState {
 				state.states.unset(xdg_toplevel::State::Fullscreen);
 				state.states.unset(xdg_toplevel::State::Activated);
 			});
-			toplevel.send_configure();
+			send_toplevel_configure(toplevel);
 		}
 	}
 
@@ -419,7 +420,7 @@ impl FerriscopeState {
 			toplevel.with_pending_state(|state| {
 				state.states.unset(xdg_toplevel::State::Activated);
 			});
-			toplevel.send_configure();
+			send_toplevel_configure(toplevel);
 		}
 		match desired {
 			Some((target, window)) => {
@@ -427,7 +428,7 @@ impl FerriscopeState {
 					toplevel.with_pending_state(|state| {
 						state.states.set(xdg_toplevel::State::Activated);
 					});
-					toplevel.send_configure();
+					send_toplevel_configure(toplevel);
 				}
 				self.set_keyboard_focus(Some(target.clone()));
 				self.focus.keyboard = Some((target, window));

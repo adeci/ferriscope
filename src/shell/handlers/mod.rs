@@ -3,7 +3,7 @@
 mod compositor;
 mod constraints;
 pub(crate) mod seat;
-mod xdg;
+pub(crate) mod xdg;
 mod xwm;
 
 use crate::shell::FerriscopeState;
